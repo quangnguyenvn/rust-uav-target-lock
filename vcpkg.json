@@ -1,0 +1,16 @@
+{
+  "name": "rust-uav-target-lock-native-deps",
+  "version-string": "0.1.0",
+  "dependencies": [
+    {
+      "name": "opencv4",
+      "default-features": false,
+      "features": [
+        "dshow",
+        "highgui",
+        "msmf",
+        "win32ui"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+/target
+/vcpkg_installed
+**/*.rs.bk
+models/*.onnx
+examples/*.mp4
+examples/*.avi
+examples/*.mov
+examples/*.mkv
+.env

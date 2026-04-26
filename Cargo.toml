@@ -1,0 +1,15 @@
+[package]
+name = "rust-uav-target-lock"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Lightweight Rust MVP for UAV-style visual target lock with YOLO ONNX, OpenCV video, simple tracking, and mock control commands."
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+ndarray = "0.17"
+opencv = { version = "0.98", default-features = false, features = ["clang-runtime", "highgui", "imgproc", "videoio"] }
+ort = "2.0.0-rc.12"
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
