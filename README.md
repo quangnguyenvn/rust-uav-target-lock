@@ -14,6 +14,20 @@ This project is for vision and tracking experiments only. It does not control a 
 - Short-horizon prediction for brief detection misses.
 - Mock UAV command output for simulator/prototyping work.
 
+## Screenshots
+
+Initial object selection:
+
+![Initial object selection](ref_pics/1_object_choose.png)
+
+Target lock overlay:
+
+![Target lock overlay](ref_pics/2_object_lock.png)
+
+Occlusion and blind-zone tracking case:
+
+![Occlusion case](ref_pics/3_occlusion_case.png)
+
 ## Requirements
 
 - Rust stable toolchain.
@@ -24,8 +38,8 @@ This project is for vision and tracking experiments only. It does not control a 
 On Windows, this repo is set up to work with vcpkg:
 
 ```powershell
-D:\Drogon\vcpkg\bootstrap-vcpkg.bat
-D:\Drogon\vcpkg\vcpkg.exe install --triplet x64-windows --x-manifest-root . --x-install-root .\vcpkg_installed
+D:\USER_PATH_NAME\vcpkg\bootstrap-vcpkg.bat
+D:\USER_PATH_NAME\vcpkg\vcpkg.exe install --triplet x64-windows --x-manifest-root . --x-install-root .\vcpkg_installed
 ```
 
 If LLVM is not in the default helper-script path, set:
