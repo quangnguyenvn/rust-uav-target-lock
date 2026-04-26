@@ -26,7 +26,20 @@ classes = [
 match_method = "center_distance"
 max_distance_px = 80
 iou_threshold = 0.3
-max_lost_frames = 20
+max_lost_frames = 45
+prediction_horizon = 0.25
+max_prediction_horizon = 0.65
+max_step_bbox_ratio = 0.35
+reacquire_radius_bbox_ratio = 2.5
+min_direction_similarity = 0.68
+switch_margin = 0.25
+switch_confirm_frames = 3
+min_locked_history_for_switch = 5
+bootstrap_max_jump_bbox_ratio = 1.25
+optical_flow_enabled = true
+optical_flow_max_corners = 48
+optical_flow_min_points = 6
+optical_flow_anchor_bbox_ratio = 1.35
 
 [control]
 dead_zone_px = 30

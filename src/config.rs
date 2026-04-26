@@ -32,6 +32,19 @@ pub struct TrackerConfig {
     pub max_distance_px: f32,
     pub iou_threshold: f32,
     pub max_lost_frames: u32,
+    pub prediction_horizon: f32,
+    pub max_prediction_horizon: f32,
+    pub max_step_bbox_ratio: f32,
+    pub reacquire_radius_bbox_ratio: f32,
+    pub min_direction_similarity: f32,
+    pub switch_margin: f32,
+    pub switch_confirm_frames: u32,
+    pub min_locked_history_for_switch: usize,
+    pub bootstrap_max_jump_bbox_ratio: f32,
+    pub optical_flow_enabled: bool,
+    pub optical_flow_max_corners: i32,
+    pub optical_flow_min_points: usize,
+    pub optical_flow_anchor_bbox_ratio: f32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
