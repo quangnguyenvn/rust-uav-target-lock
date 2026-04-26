@@ -247,6 +247,8 @@ fn draw_command_text(frame: &mut Mat, command: &ControlCommand) -> Result<()> {
             "target_offset: ({:.1}, {:.1})",
             command.offset_x, command.offset_y
         ),
+        format!("predicted_speed: {:.2}", command.predicted_speed),
+        format!("predicted_distance: {:.1}", command.predicted_distance),
     ];
 
     for (idx, line) in lines.iter().enumerate() {

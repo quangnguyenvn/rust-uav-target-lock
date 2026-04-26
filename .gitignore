@@ -7,3 +7,4 @@ examples/*.avi
 examples/*.mov
 examples/*.mkv
 .env
+README_CODEX.md

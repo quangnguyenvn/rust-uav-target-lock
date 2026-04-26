@@ -56,6 +56,8 @@ impl VisualServo {
             offset_x,
             offset_y,
             target_id: Some(target.id),
+            predicted_speed: 0.0,
+            predicted_distance: 0.0,
         }
     }
 }

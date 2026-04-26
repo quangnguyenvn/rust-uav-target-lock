@@ -108,4 +108,6 @@ pub struct ControlCommand {
     pub offset_x: f32,
     pub offset_y: f32,
     pub target_id: Option<u32>,
+    pub predicted_speed: f32,
+    pub predicted_distance: f32,
 }

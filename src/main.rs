@@ -61,6 +61,16 @@ struct ObjectMemory {
     stable_anchor: Option<StableTrajectoryAnchor>,
 }
 
+#[derive(Debug, Clone)]
+struct OcclusionContext {
+    entry_frame: u64,
+    entry_center: (f32, f32),
+    direction: (f32, f32),
+    bbox_diag: f32,
+    ordered_identities: Vec<u32>,
+    active: bool,
+}
+
 #[derive(Debug, Parser)]
 #[command(author, version, about)]
 struct Args {
@@ -84,6 +94,9 @@ struct Args {
         help = "Skip the terminal prompt and auto-lock the object closest to frame center"
     )]
     auto_select: bool,
+
+    #[arg(long, help = "Print occlusion/reacquire candidate diagnostics")]
+    debug_tracking: bool,
 }
 
 fn main() -> Result<()> {
@@ -116,6 +129,8 @@ fn main() -> Result<()> {
     let mut locked_target_id: Option<u32> = None;
     let mut target_profile: Option<TargetProfile> = None;
     let mut object_memories: Vec<ObjectMemory> = Vec::new();
+    let mut occlusion_context: Option<OcclusionContext> = None;
+    let mut target_missing_hits = 0_u32;
     let mut pending = None;
 
     if !args.auto_select {
@@ -147,6 +162,13 @@ fn main() -> Result<()> {
 
         if !args.auto_select {
             update_object_memories(&mut object_memories, locked_target_id, &tracks, frame_idx);
+            refresh_occlusion_context_before_select(
+                &mut occlusion_context,
+                target_profile.as_ref(),
+                &object_memories,
+                &tracks,
+                frame_idx,
+            );
         }
 
         let flow_observation = if args.auto_select {
@@ -165,6 +187,8 @@ fn main() -> Result<()> {
                 &config.tracker,
                 flow_observation.as_ref(),
                 &object_memories,
+                occlusion_context.as_ref(),
+                args.debug_tracking,
             )
         };
         if args.auto_select {
@@ -172,6 +196,25 @@ fn main() -> Result<()> {
         }
 
         if !args.auto_select {
+            if target
+                .as_ref()
+                .map(|track| track.lost_frames == 0)
+                .unwrap_or(false)
+            {
+                target_missing_hits = 0;
+            } else {
+                target_missing_hits += 1;
+            }
+
+            update_occlusion_context_after_select(
+                &mut occlusion_context,
+                target_profile.as_ref(),
+                &object_memories,
+                target.as_ref(),
+                frame_idx,
+                target_missing_hits,
+            );
+
             if let (Some(id), Some(track)) = (
                 locked_target_id,
                 target.as_ref().filter(|track| track.lost_frames == 0),
@@ -181,8 +224,9 @@ fn main() -> Result<()> {
         }
 
         let control_target = target.as_ref().filter(|track| track.lost_frames <= 5);
-        let command =
+        let mut command =
             controller.command_for_target(control_target, frame.cols() as f32, frame.rows() as f32);
+        apply_prediction_metrics(&mut command, target_profile.as_ref(), frame_idx);
 
         if frame_idx % config.general.log_every_n_frames.max(1) == 0 {
             print_command(target.as_ref(), &command);
@@ -353,6 +397,77 @@ impl ObjectMemory {
     }
 }
 
+impl OcclusionContext {
+    fn from_profile_and_memories(
+        profile: &TargetProfile,
+        memories: &[ObjectMemory],
+        frame_idx: u64,
+        active: bool,
+    ) -> Option<Self> {
+        let direction = profile_direction(profile);
+        if vector_magnitude(direction) < 1.0 {
+            return None;
+        }
+
+        let entry_center = profile_anchor_center(profile);
+        let bbox = profile_anchor_bbox(profile);
+        let bbox_diag = bbox.w.hypot(bbox.h).max(1.0);
+        let dir = normalize(direction);
+        let corridor_limit = (bbox_diag * 3.2).clamp(45.0, 140.0);
+        let mut ordered = memories
+            .iter()
+            .filter(|memory| memory.class_name == profile.class_name && memory.lost_frames <= 90)
+            .filter_map(|memory| {
+                let center = memory
+                    .history
+                    .last()
+                    .copied()
+                    .unwrap_or_else(|| memory.bbox.center());
+                let rel = (center.0 - entry_center.0, center.1 - entry_center.1);
+                let progress = dot(rel, dir);
+                let lateral =
+                    vector_magnitude((rel.0 - dir.0 * progress, rel.1 - dir.1 * progress));
+                let motion = memory.direction();
+                let same_direction = memory.identity_id == profile.identity_id
+                    || vector_magnitude(motion) < 1.0
+                    || direction_similarity(direction, motion) >= 0.55;
+
+                if lateral <= corridor_limit && same_direction {
+                    Some((memory.identity_id, progress))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+
+        if !ordered
+            .iter()
+            .any(|(identity_id, _)| *identity_id == profile.identity_id)
+        {
+            ordered.push((profile.identity_id, 0.0));
+        }
+
+        ordered.sort_by(|a, b| b.1.total_cmp(&a.1));
+        ordered.dedup_by_key(|(identity_id, _)| *identity_id);
+
+        if ordered.len() < 2 {
+            return None;
+        }
+
+        Some(Self {
+            entry_frame: frame_idx,
+            entry_center,
+            direction,
+            bbox_diag,
+            ordered_identities: ordered
+                .into_iter()
+                .map(|(identity_id, _)| identity_id)
+                .collect(),
+            active,
+        })
+    }
+}
+
 fn acquire_initial_selection(
     video: &mut VideoInput,
     detector: &mut dyn Detector,
@@ -436,6 +551,76 @@ fn show_selection_preview(frame: &Mat, tracks: &[Track]) -> Result<()> {
     highgui::wait_key(500)?;
     println!("Selection preview is shown in the video window.");
     Ok(())
+}
+
+fn refresh_occlusion_context_before_select(
+    context: &mut Option<OcclusionContext>,
+    profile: Option<&TargetProfile>,
+    memories: &[ObjectMemory],
+    tracks: &[Track],
+    frame_idx: u64,
+) {
+    let Some(profile) = profile else {
+        *context = None;
+        return;
+    };
+
+    if context.as_ref().map(|ctx| ctx.active).unwrap_or(false) {
+        return;
+    }
+
+    let target_visible_by_track_id = tracks.iter().any(|track| {
+        track.id == profile.track_id
+            && track.class_name == profile.class_name
+            && track.lost_frames == 0
+    });
+
+    if target_visible_by_track_id {
+        if let Some(next) =
+            OcclusionContext::from_profile_and_memories(profile, memories, frame_idx, false)
+        {
+            *context = Some(next);
+        }
+    }
+}
+
+fn update_occlusion_context_after_select(
+    context: &mut Option<OcclusionContext>,
+    profile: Option<&TargetProfile>,
+    memories: &[ObjectMemory],
+    target: Option<&Track>,
+    frame_idx: u64,
+    missing_hits: u32,
+) {
+    let Some(profile) = profile else {
+        return;
+    };
+
+    if target.map(|track| track.lost_frames == 0).unwrap_or(false) {
+        if let Some(next) =
+            OcclusionContext::from_profile_and_memories(profile, memories, frame_idx, false)
+        {
+            *context = Some(next);
+        } else if let Some(ctx) = context.as_mut() {
+            ctx.active = false;
+        }
+        return;
+    }
+
+    if context.as_ref().map(|ctx| ctx.active).unwrap_or(false) {
+        return;
+    }
+
+    if missing_hits < 6 {
+        return;
+    }
+
+    if let Some(ctx) = context.as_mut() {
+        ctx.active = true;
+        ctx.entry_frame = frame_idx;
+    } else {
+        *context = OcclusionContext::from_profile_and_memories(profile, memories, frame_idx, true);
+    }
 }
 
 fn update_object_memories(
@@ -566,6 +751,216 @@ fn memory_match_score(memory: &ObjectMemory, track: &Track, frame_idx: u64) -> O
     )
 }
 
+fn passes_occlusion_order(
+    target_identity_id: u32,
+    track: &Track,
+    tracks: &[Track],
+    context: Option<&OcclusionContext>,
+    frame_idx: u64,
+) -> bool {
+    let Some(context) = context else {
+        return true;
+    };
+    if !context.active || context.ordered_identities.len() < 2 || track.lost_frames != 0 {
+        return true;
+    }
+
+    if frame_idx.saturating_sub(context.entry_frame) > 90 {
+        return true;
+    }
+
+    let Some(target_rank) = context
+        .ordered_identities
+        .iter()
+        .position(|identity_id| *identity_id == target_identity_id)
+    else {
+        return true;
+    };
+
+    if target_rank == 0 {
+        return true;
+    }
+
+    let mut exit_candidates = tracks
+        .iter()
+        .filter(|candidate| {
+            candidate.lost_frames == 0
+                && candidate.class_name == track.class_name
+                && in_occlusion_exit_corridor(context, candidate.bbox.center())
+        })
+        .map(|candidate| {
+            (
+                candidate.id,
+                dot(
+                    (
+                        candidate.bbox.center().0 - context.entry_center.0,
+                        candidate.bbox.center().1 - context.entry_center.1,
+                    ),
+                    normalize(context.direction),
+                ),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    if exit_candidates.len() <= target_rank {
+        return false;
+    }
+
+    exit_candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+    exit_candidates
+        .get(target_rank)
+        .map(|(track_id, _)| *track_id == track.id)
+        .unwrap_or(false)
+}
+
+fn in_occlusion_exit_corridor(context: &OcclusionContext, center: (f32, f32)) -> bool {
+    let direction = normalize(context.direction);
+    let rel = (
+        center.0 - context.entry_center.0,
+        center.1 - context.entry_center.1,
+    );
+    let progress = dot(rel, direction);
+    let lateral = vector_magnitude((
+        rel.0 - direction.0 * progress,
+        rel.1 - direction.1 * progress,
+    ));
+    let max_backward = -context.bbox_diag * 0.75;
+    let max_lateral = (context.bbox_diag * 3.5).clamp(55.0, 160.0);
+
+    progress >= max_backward && lateral <= max_lateral
+}
+
+fn select_occlusion_exit_target<'a>(
+    profile: &TargetProfile,
+    tracks: &'a [Track],
+    context: Option<&OcclusionContext>,
+    frame_idx: u64,
+    debug_tracking: bool,
+) -> Option<&'a Track> {
+    let Some(context) = context else {
+        return None;
+    };
+    if !context.active || frame_idx.saturating_sub(context.entry_frame) > 90 {
+        if debug_tracking && frame_idx % 5 == 0 {
+            println!(
+                "debug_tracking frame={} occlusion_exit inactive_or_expired active={} age={} tracks={}",
+                frame_idx,
+                context.active,
+                frame_idx.saturating_sub(context.entry_frame),
+                tracks.len()
+            );
+        }
+        return None;
+    }
+
+    let Some(target_rank) = context
+        .ordered_identities
+        .iter()
+        .position(|identity_id| *identity_id == profile.identity_id)
+    else {
+        return None;
+    };
+    let direction = normalize(context.direction);
+    let min_exit_progress = (context.bbox_diag * 2.0).clamp(32.0, 90.0);
+    let mut exit_candidates = Vec::new();
+
+    if debug_tracking && frame_idx % 5 == 0 {
+        println!(
+            "debug_tracking frame={} occlusion_exit active age={} order={:?} target_rank={} entry=({:.1},{:.1}) dir=({:.2},{:.2}) bbox_diag={:.1} min_progress={:.1}",
+            frame_idx,
+            frame_idx.saturating_sub(context.entry_frame),
+            context.ordered_identities,
+            target_rank,
+            context.entry_center.0,
+            context.entry_center.1,
+            context.direction.0,
+            context.direction.1,
+            context.bbox_diag,
+            min_exit_progress
+        );
+    }
+
+    for track in tracks
+        .iter()
+        .filter(|track| track.lost_frames == 0 && track.class_name == profile.class_name)
+    {
+        let center = track.bbox.center();
+        let rel = (
+            center.0 - context.entry_center.0,
+            center.1 - context.entry_center.1,
+        );
+        let progress = dot(rel, direction);
+        let lateral = vector_magnitude((
+            rel.0 - direction.0 * progress,
+            rel.1 - direction.1 * progress,
+        ));
+        let in_corridor = in_occlusion_exit_corridor(context, center);
+        let candidate_motion = track_direction(track);
+        let candidate_speed = vector_magnitude(candidate_motion);
+        let dir_similarity = if candidate_speed >= 0.8 {
+            direction_similarity(context.direction, candidate_motion)
+        } else {
+            0.5
+        };
+
+        let direction_reliable = track.observed_frames >= 3 && candidate_speed < 40.0;
+        let reject_reason = if !in_corridor {
+            Some("corridor")
+        } else if progress < min_exit_progress {
+            Some("progress")
+        } else if direction_reliable && candidate_speed >= 0.8 && dir_similarity < 0.55 {
+            Some("direction")
+        } else {
+            None
+        };
+
+        if debug_tracking && frame_idx % 5 == 0 {
+            println!(
+                "debug_tracking frame={} exit_candidate track={} conf={:.2} center=({:.1},{:.1}) progress={:.1} lateral={:.1} speed={:.1} dir_sim={:.2} observed={} reject={}",
+                frame_idx,
+                track.id,
+                track.confidence,
+                center.0,
+                center.1,
+                progress,
+                lateral,
+                candidate_speed,
+                dir_similarity,
+                track.observed_frames,
+                reject_reason.unwrap_or("none")
+            );
+        }
+
+        if reject_reason.is_none() {
+            exit_candidates.push((track, progress));
+        }
+    }
+
+    if exit_candidates.len() <= target_rank {
+        if debug_tracking && frame_idx % 5 == 0 {
+            println!(
+                "debug_tracking frame={} occlusion_exit reject=rank candidates={} target_rank={}",
+                frame_idx,
+                exit_candidates.len(),
+                target_rank
+            );
+        }
+        return None;
+    }
+
+    exit_candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let selected = exit_candidates.get(target_rank).map(|(track, _)| *track);
+    if debug_tracking && frame_idx % 5 == 0 {
+        if let Some(track) = selected {
+            println!(
+                "debug_tracking frame={} occlusion_exit selected_track={} rank={}",
+                frame_idx, track.id, target_rank
+            );
+        }
+    }
+    selected
+}
+
 fn select_profile_target(
     tracks: &[Track],
     profile: Option<&mut TargetProfile>,
@@ -573,8 +968,21 @@ fn select_profile_target(
     tracker_config: &TrackerConfig,
     flow: Option<&FlowObservation>,
     memories: &[ObjectMemory],
+    occlusion_context: Option<&OcclusionContext>,
+    debug_tracking: bool,
 ) -> Option<Track> {
     let profile = profile?;
+    if let Some(exit_target) = select_occlusion_exit_target(
+        profile,
+        tracks,
+        occlusion_context,
+        frame_idx,
+        debug_tracking,
+    ) {
+        profile.confirm_switch(exit_target, frame_idx);
+        return Some(exit_target.clone());
+    }
+
     let current = tracks
         .iter()
         .find(|track| track.id == profile.track_id && track.class_name == profile.class_name);
@@ -583,6 +991,13 @@ fn select_profile_target(
             track.lost_frames == 0
                 && passes_identity_gates(profile, track, frame_idx, tracker_config, flow)
                 && !belongs_to_other_memory(profile.identity_id, track, memories, frame_idx)
+                && passes_occlusion_order(
+                    profile.identity_id,
+                    track,
+                    tracks,
+                    occlusion_context,
+                    frame_idx,
+                )
         })
         .map(|track| target_reacquire_score(profile, track, frame_idx, tracker_config, flow));
 
@@ -597,6 +1012,15 @@ fn select_profile_target(
                 continue;
             }
             if belongs_to_other_memory(profile.identity_id, track, memories, frame_idx) {
+                continue;
+            }
+            if !passes_occlusion_order(
+                profile.identity_id,
+                track,
+                tracks,
+                occlusion_context,
+                frame_idx,
+            ) {
                 continue;
             }
 
@@ -632,6 +1056,13 @@ fn select_profile_target(
         if track.lost_frames == 0 {
             if passes_identity_gates(profile, track, frame_idx, tracker_config, flow)
                 && !belongs_to_other_memory(profile.identity_id, track, memories, frame_idx)
+                && passes_occlusion_order(
+                    profile.identity_id,
+                    track,
+                    tracks,
+                    occlusion_context,
+                    frame_idx,
+                )
             {
                 profile.update(track, frame_idx);
                 return Some(track.clone());
@@ -1130,21 +1561,47 @@ fn size_difference(a: BBox, b: BBox) -> f32 {
     area_ratio * 0.6 + aspect_ratio * 0.4
 }
 
+fn apply_prediction_metrics(
+    command: &mut ControlCommand,
+    profile: Option<&TargetProfile>,
+    frame_idx: u64,
+) {
+    command.predicted_speed = profile.map(profile_speed).unwrap_or(0.0);
+    command.predicted_distance = profile
+        .and_then(|profile| {
+            profile
+                .stable_anchor
+                .map(|anchor| expected_anchor_progress(anchor, frame_idx))
+        })
+        .unwrap_or(0.0);
+}
+
 fn print_command(target: Option<&Track>, command: &ControlCommand) {
     if let Some(target) = target {
         println!(
-            "target_id={} class={} offset_x={:.1} offset_y={:.1} yaw_rate={:.3} pitch_rate={:.3} forward_cmd={:.3}",
+            "target_id={} class={} offset_x={:.1} offset_y={:.1} yaw_rate={:.3} pitch_rate={:.3} forward_cmd={:.3} predicted_speed={:.2} predicted_distance={:.1}",
             target.id,
             target.class_name,
             command.offset_x,
             command.offset_y,
             command.yaw_rate,
             command.pitch_rate,
-            command.forward_cmd
+            command.forward_cmd,
+            command.predicted_speed,
+            command.predicted_distance
         );
     } else {
         println!(
-            "target_id=none class=none offset_x=0.0 offset_y=0.0 yaw_rate=0.000 pitch_rate=0.000 forward_cmd=0.000"
+            "target_id=none class=none offset_x=0.0 offset_y=0.0 yaw_rate=0.000 pitch_rate=0.000 forward_cmd=0.000 predicted_speed={:.2} predicted_distance={:.1}",
+            command.predicted_speed,
+            command.predicted_distance
         );
     }
+}
+
+fn profile_speed(profile: &TargetProfile) -> f32 {
+    profile
+        .stable_anchor
+        .map(|anchor| anchor.speed)
+        .unwrap_or_else(|| vector_magnitude(trajectory_direction(&profile.history)))
 }
